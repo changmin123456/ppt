@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Deckshare</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top"><a class="logo" href="#/">Deckshare</a><button class="ghost" id="logout" hidden>로그아웃</button></header>
+<main id="app"></main>
+<div class="toast" id="toast"></div>
+<script>
+const $ = (s, el = document) => el.querySelector(s);
+const app = $('#app');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const dur = (s) => { s = Math.round(s || 0); if (s < 60) return s + '초'; const m = Math.floor(s / 60); return m < 60 ? `${m}분 ${s % 60}초` : `${Math.floor(m / 60)}시간 ${m % 60}분`; };
+const ago = (t) => { if (!t) return '-'; const d = (Date.now() - t) / 1000; if (d < 60) return '방금 전'; if (d < 3600) return Math.floor(d / 60) + '분 전'; if (d < 86400) return Math.floor(d / 3600) + '시간 전'; if (d < 86400 * 7) return Math.floor(d / 86400) + '일 전'; return new Date(t).toLocaleDateString('ko-KR'); };
+const dt = (t) => new Date(t).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const device = (ua) => /iPhone|Android.*Mobile/.test(ua) ? '모바일' : /iPad|Android/.test(ua) ? '태블릿' : 'PC';
+let toastT;
+const toast = (m) => { const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2200); };
+
+async function api(url, opt = {}) {
+  if (opt.json) { opt.body = JSON.stringify(opt.json); opt.headers = { 'Content-Type': 'application/json' }; }
+  const r = await fetch(url, opt);
+  if (r.status === 401 && url !== '/api/login') { renderLogin(); throw new Error('auth'); }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || '문제가 생겼어요. 잠시 후 다시 시도해 주세요');
+  return data;
+}
+const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { if (e.message !== 'auth') toast(e.message); } };
+
+function renderLogin() {
+  $('#logout').hidden = true;
+  app.innerHTML = `<form class="card login"><h2>로그인</h2>
+    <div class="row"><input type="password" id="pw" placeholder="비밀번호" style="flex:1" autofocus><button class="primary">들어가기</button></div></form>`;
+  $('form', app).onsubmit = guard(async (e) => { e.preventDefault(); await api('/api/login', { method: 'POST', json: { password: $('#pw').value } }); route(); });
+}
+
+async function renderHome() {
+  const decks = await api('/api/decks');
+  app.innerHTML = `
+    <div class="row between"><div><h1>자료</h1><div class="sub">PPT나 PDF를 올리고 링크로 공유해 보세요</div></div>
+      <button class="primary" id="add">자료 올리기</button><input type="file" id="file" accept=".ppt,.pptx,.pdf" hidden></div>
+    <div class="card" style="padding:8px 12px">${decks.length ? `<table>
+      <tr><th>제목</th><th class="num">슬라이드</th><th class="num">공유 링크</th><th class="num">열람</th><th class="hide-m">마지막 열람</th></tr>
+      ${decks.map((d) => `<tr class="click" data-id="${esc(d.id)}"><td><b>${esc(d.title)}</b><div class="sub small">${dt(d.created_at)} 등록</div></td>
+        <td class="num">${d.pages}장</td><td class="num">${d.links}개</td><td class="num">${d.visits}회</td><td class="hide-m sub">${ago(d.last_seen)}</td></tr>`).join('')}
+      </table>` : `<div class="empty">아직 올린 자료가 없어요</div>`}</div>`;
+  app.querySelectorAll('tr.click').forEach((tr) => tr.onclick = () => location.hash = '#/deck/' + tr.dataset.id);
+  $('#add').onclick = () => $('#file').click();
+  $('#file').onchange = guard(async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    const btn = $('#add'); btn.disabled = true; btn.textContent = '올리는 중…';
+    try {
+      const fd = new FormData(); fd.append('file', f);
+      const { id } = await api('/api/decks', { method: 'POST', body: fd });
+      location.hash = '#/deck/' + id;
+    } finally { btn.disabled = false; btn.textContent = '자료 올리기'; }
+  });
+}
+
+let openLink = null, videoMode = 'youtube';
+async function renderDeck(id) {
+  const { deck, links, videos, slides } = await api('/api/decks/' + id);
+  const by = Object.fromEntries(slides.map((s) => [s.key, s]));
+  const totalVisits = links.reduce((a, l) => a + l.visits, 0);
+  const totalSec = links.reduce((a, l) => a + l.seconds, 0);
+  const opened = links.filter((l) => l.visits).length;
+  const url = (l) => `${location.origin}/v/${l.id}`;
+
+  // 슬라이드 순서: 페이지 사이에 영상을 끼워 넣어요
+  const seq = [];
+  for (let p = 1; p <= deck.pages; p++) {
+    seq.push({ key: 'p' + p, label: `슬라이드 ${p}` });
+    videos.filter((v) => v.after_page === p).forEach((v) => seq.push({ key: 'v' + v.id, label: '▶ ' + v.title, video: true }));
+  }
+  const max = Math.max(1, ...seq.map((s) => by[s.key]?.seconds || 0));
+
+  app.innerHTML = `
+    <a href="#/" class="sub small">← 자료 목록</a>
+    <div class="row between" style="margin-top:6px"><div><h1>${esc(deck.title)}</h1><div class="sub">슬라이드 ${deck.pages}장 · 영상 ${videos.length}개</div></div>
+      <button class="ghost danger" id="delDeck">자료 삭제</button></div>
+    <div class="stats">
+      <div class="stat"><span class="sub small">공유한 사람</span><b>${links.length}명</b></div>
+      <div class="stat"><span class="sub small">열어본 사람</span><b>${opened}명</b></div>
+      <div class="stat"><span class="sub small">총 열람</span><b>${totalVisits}회</b></div>
+      <div class="stat"><span class="sub small">총 열람 시간</span><b>${dur(totalSec)}</b></div>
+    </div>
+
+    <div class="card"><h2>공유 링크</h2>
+      <form class="row" id="linkForm"><input type="text" id="linkName" placeholder="받는 사람 (예: 김민수 / A사)" style="flex:1" maxlength="80"><button class="primary">링크 만들기</button></form>
+      <div class="sub small" style="margin-top:6px">받는 사람마다 링크를 따로 만들면 누가 얼마나 봤는지 알 수 있어요</div>
+      ${links.length ? `<table style="margin-top:10px">
+        <tr><th>받는 사람</th><th class="num">열람</th><th class="num">열람 시간</th><th class="num hide-m">본 슬라이드</th><th class="num hide-m">영상 시청</th><th class="hide-m">마지막 열람</th><th></th></tr>
+        ${links.map((l) => `<tr class="click" data-link="${esc(l.id)}">
+          <td><b>${esc(l.name)}</b> ${l.visits ? '<span class="tag">열람</span>' : '<span class="tag gray">미열람</span>'}</td>
+          <td class="num">${l.visits}회</td><td class="num">${dur(l.seconds)}</td>
+          <td class="num hide-m">${l.pages_seen}/${deck.pages}</td><td class="num hide-m">${dur(l.video_seconds)}</td>
+          <td class="hide-m sub">${ago(l.last_seen)}</td>
+          <td class="num" style="white-space:nowrap"><button data-copy="${esc(url(l))}">링크 복사</button><button class="ghost danger" data-del-link="${esc(l.id)}">삭제</button></td></tr>
+          <tr class="detail" data-detail="${esc(l.id)}" hidden><td colspan="7"></td></tr>`).join('')}
+        </table>` : ''}
+    </div>
+
+    <div class="card"><h2>슬라이드별 열람 시간</h2>
+      ${totalVisits ? `<div class="bars">${seq.map((s) => { const v = by[s.key]; return `<div class="bar ${s.video ? 'video' : ''}">
+        <div class="label" title="${esc(s.label)}">${esc(s.label)}</div>
+        <div class="track"><div class="fill" style="width:${((v?.seconds || 0) / max) * 100}%"></div></div>
+        <div class="val">${dur(v?.seconds)}</div></div>`; }).join('')}</div>` : '<div class="empty">아직 열람 기록이 없어요</div>'}
+    </div>
+
+    <div class="card"><div class="row between"><h2>영상</h2>
+        <div class="tabs"><button type="button" data-mode="youtube">유튜브 링크</button><button type="button" data-mode="file">파일 올리기</button></div></div>
+      <form class="row" id="videoForm">
+        <input type="number" id="vPage" min="1" max="${deck.pages}" placeholder="슬라이드 번호" style="width:140px" required>
+        <input type="text" id="vTitle" placeholder="영상 제목 (선택)" style="width:180px" maxlength="80">
+        <input type="url" id="vUrl" placeholder="https://youtu.be/…" style="flex:1">
+        <input type="file" id="vFile" accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v" style="flex:1">
+        <button class="primary" id="vBtn">영상 넣기</button></form>
+      <div class="sub small" style="margin-top:6px">입력한 번호의 슬라이드 바로 다음에 영상이 재생돼요</div>
+      ${videos.length ? `<table style="margin-top:10px"><tr><th>위치</th><th>제목</th><th>종류</th><th class="num">시청 시간</th><th></th></tr>
+        ${videos.map((v) => `<tr><td>슬라이드 ${v.after_page} 다음</td><td><b>${esc(v.title)}</b></td><td>${v.kind === 'youtube' ? '유튜브' : '올린 파일'}</td>
+          <td class="num">${dur(by['w' + v.id]?.seconds)}</td>
+          <td class="num"><button class="ghost danger" data-del-video="${esc(v.id)}">삭제</button></td></tr>`).join('')}</table>` : ''}
+    </div>`;
+
+  const reload = () => renderDeck(id);
+  $('#delDeck').onclick = guard(async () => { if (!confirm('자료와 열람 기록을 모두 삭제할까요?')) return; await api('/api/decks/' + id, { method: 'DELETE' }); location.hash = '#/'; });
+  $('#linkForm').onsubmit = guard(async (e) => {
+    e.preventDefault();
+    const { id: lid } = await api(`/api/decks/${id}/links`, { method: 'POST', json: { name: $('#linkName').value } });
+    await navigator.clipboard?.writeText(`${location.origin}/v/${lid}`).catch(() => {});
+    toast('링크를 만들고 복사했어요'); reload();
+  });
+  app.querySelectorAll('[data-copy]').forEach((b) => b.onclick = async (e) => { e.stopPropagation(); await navigator.clipboard?.writeText(b.dataset.copy).catch(() => {}); toast('링크를 복사했어요'); });
+  app.querySelectorAll('[data-del-link]').forEach((b) => b.onclick = guard(async (e) => { e.stopPropagation(); if (!confirm('링크를 삭제할까요? 받는 사람이 더 이상 열 수 없어요.')) return; await api('/api/links/' + b.dataset.delLink, { method: 'DELETE' }); reload(); }));
+  app.querySelectorAll('[data-del-video]').forEach((b) => b.onclick = guard(async () => { if (!confirm('영상을 삭제할까요?')) return; await api('/api/videos/' + b.dataset.delVideo, { method: 'DELETE' }); reload(); }));
+
+  const showDetail = guard(async (lid) => {
+    const row = $(`[data-detail="${CSS.escape(lid)}"]`); if (!row) return;
+    const visits = await api(`/api/links/${lid}/visits`);
+    const label = Object.fromEntries(seq.map((s) => [s.key, s.label]));
+    row.firstElementChild.innerHTML = visits.length ? visits.map((v) => {
+      const d = Object.fromEntries(v.durations.map((x) => [x.key, x.seconds]));
+      const total = v.durations.filter((x) => x.key[0] !== 'w').reduce((a, x) => a + x.seconds, 0);
+      const m = Math.max(1, ...seq.map((s) => d[s.key] || 0));
+      return `<div style="margin-bottom:14px"><div style="margin-bottom:6px"><b>${dt(v.started_at)}</b> <span class="sub">· ${device(v.ua || '')} · ${dur(total)}</span></div>
+        <div class="bars">${seq.map((s) => `<div class="bar ${s.video ? 'video' : ''}"><div class="label">${esc(label[s.key])}</div>
+          <div class="track"><div class="fill" style="width:${((d[s.key] || 0) / m) * 100}%"></div></div><div class="val">${dur(d[s.key])}</div></div>`).join('')}</div></div>`;
+    }).join('') : '<span class="sub">아직 열어보지 않았어요</span>';
+    row.hidden = false;
+  });
+  app.querySelectorAll('tr[data-link]').forEach((tr) => tr.onclick = () => {
+    const lid = tr.dataset.link, row = $(`[data-detail="${CSS.escape(lid)}"]`);
+    if (!row.hidden) { row.hidden = true; openLink = null; return; }
+    openLink = lid; showDetail(lid);
+  });
+  if (openLink) showDetail(openLink);
+
+  const setMode = (m) => { videoMode = m; $('#vUrl').hidden = m !== 'youtube'; $('#vFile').hidden = m !== 'file';
+    app.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === m)); };
+  app.querySelectorAll('[data-mode]').forEach((b) => b.onclick = () => setMode(b.dataset.mode));
+  setMode(videoMode);
+  $('#videoForm').onsubmit = guard(async (e) => {
+    e.preventDefault();
+    const fd = new FormData(); fd.append('afterPage', $('#vPage').value); fd.append('title', $('#vTitle').value);
+    if (videoMode === 'youtube') fd.append('url', $('#vUrl').value);
+    else { if (!$('#vFile').files[0]) return toast('영상 파일을 선택해 주세요'); fd.append('file', $('#vFile').files[0]); }
+    const btn = $('#vBtn'); btn.disabled = true; btn.textContent = '넣는 중…';
+    try { await api(`/api/decks/${id}/videos`, { method: 'POST', body: fd }); toast('영상을 넣었어요'); reload(); }
+    finally { btn.disabled = false; btn.textContent = '영상 넣기'; }
+  });
+}
+
+const route = guard(async () => {
+  await api('/api/me');
+  $('#logout').hidden = false;
+  const m = location.hash.match(/^#\/deck\/([\w-]+)/);
+  if (m) await renderDeck(m[1]); else await renderHome();
+});
+$('#logout').onclick = async () => { await fetch('/api/logout', { method: 'POST' }); renderLogin(); };
+window.onhashchange = () => { openLink = null; route(); };
+route();
+</script>
+</body>
+</html>

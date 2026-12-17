@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>자료</title>
+<style>
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; }
+  body { background:#101216; color:#e8eaed; font-family:-apple-system,BlinkMacSystemFont,"Pretendard","Apple SD Gothic Neo","Noto Sans KR","Segoe UI",sans-serif; display:flex; flex-direction:column; overflow:hidden; }
+  header { height:48px; padding:0 16px; display:flex; align-items:center; font-weight:600; font-size:15px; flex:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #stage { flex:1; min-height:0; display:flex; align-items:center; justify-content:center; padding:0 12px; position:relative; }
+  canvas { background:#fff; border-radius:4px; box-shadow:0 8px 40px rgba(0,0,0,.5); max-width:100%; max-height:100%; }
+  #video { width:100%; height:100%; display:flex; align-items:center; justify-content:center; }
+  #video video, #video .yt { width:min(100%, calc((100vh - 120px) * 16 / 9)); aspect-ratio:16/9; background:#000; border-radius:4px; }
+  #video .yt iframe { width:100%; height:100%; border:0; border-radius:4px; }
+  .nav { position:absolute; top:0; bottom:0; width:18%; border:0; background:transparent; cursor:pointer; color:#fff; font-size:32px; opacity:0; transition:opacity .15s; }
+  .nav:hover { opacity:.85; } .nav.prev { left:0; text-align:left; padding-left:14px; } .nav.next { right:0; text-align:right; padding-right:14px; }
+  #stage.video .nav { width:56px; opacity:.5; }
+  footer { height:56px; flex:none; display:flex; align-items:center; justify-content:center; gap:14px; font-size:14px; font-variant-numeric:tabular-nums; }
+  footer button { font:inherit; color:#e8eaed; background:#23262d; border:0; border-radius:8px; width:40px; height:36px; cursor:pointer; font-size:16px; }
+  footer button:disabled { opacity:.35; cursor:default; }
+  #progress { height:3px; background:#23262d; flex:none; } #progress div { height:100%; background:#4c8dff; width:0; transition:width .2s; }
+  #msg { margin:auto; color:#9aa0a6; }
+</style>
+</head>
+<body>
+<header id="title"></header>
+<div id="stage"><div id="msg">자료를 불러오고 있어요…</div></div>
+<div id="progress"><div></div></div>
+<footer hidden><button id="prev" aria-label="이전">‹</button><span id="pos"></span><button id="next" aria-label="다음">›</button></footer>
+<script type="module">
+import * as pdfjsLib from '/pdfjs/build/pdf.min.mjs';
+pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdfjs/build/pdf.worker.min.mjs';
+
+const token = location.pathname.split('/').pop();
+const $ = (s) => document.querySelector(s);
+const stage = $('#stage');
+
+const info = await fetch('/api/view/' + token).then((r) => r.ok ? r.json() : null).catch(() => null);
+if (!info) { $('#msg').textContent = '링크가 만료되었거나 존재하지 않아요'; throw new Error('not found'); }
+document.title = info.title; $('#title').textContent = info.title;
+
+const pdf = await pdfjsLib.getDocument({ url: info.file, cMapUrl: '/pdfjs/cmaps/', cMapPacked: true, standardFontDataUrl: '/pdfjs/standard_fonts/' }).promise;
+const slides = [];
+for (let p = 1; p <= pdf.numPages; p++) {
+  slides.push({ key: 'p' + p, page: p });
+  info.videos.filter((v) => v.after_page === p).forEach((v) => slides.push({ key: 'v' + v.id, video: v }));
+}
+
+// ---------- 열람 추적 ----------
+const { visitId } = await fetch(`/api/view/${token}/visit`, { method: 'POST' }).then((r) => r.json());
+let pending = {}, cur = 0, playing = false, lastActive = Date.now();
+const flush = () => {
+  if (!Object.keys(pending).length) return;
+  const body = JSON.stringify({ visitId, durations: pending }); pending = {};
+  if (!navigator.sendBeacon?.(`/api/view/${token}/track`, new Blob([body], { type: 'text/plain' })))
+    fetch(`/api/view/${token}/track`, { method: 'POST', body, headers: { 'Content-Type': 'text/plain' }, keepalive: true }).catch(() => {});
+};
+['pointermove', 'pointerdown', 'keydown', 'touchstart', 'wheel'].forEach((e) => addEventListener(e, () => lastActive = Date.now(), { passive: true }));
+setInterval(() => {
+  if (document.visibilityState !== 'visible') return;
+  // 영상 재생 중이 아니면, 2분 넘게 조작이 없을 때는 자리 비움으로 보고 세지 않아요
+  if (!playing && Date.now() - lastActive > 120000) return;
+  const s = slides[cur];
+  pending[s.key] = (pending[s.key] || 0) + 1;
+  if (playing && s.video) pending['w' + s.video.id] = (pending['w' + s.video.id] || 0) + 1;
+}, 1000);
+setInterval(flush, 5000);
+addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && flush());
+addEventListener('pagehide', flush);
+
+// ---------- 화면 ----------
+stage.innerHTML = `<canvas id="cv"></canvas><div id="video" hidden></div>
+  <button class="nav prev" aria-label="이전">‹</button><button class="nav next" aria-label="다음">›</button>`;
+const cv = $('#cv'), videoBox = $('#video');
+$('footer').hidden = false;
+let task = null, ytReady = null;
+const loadYT = () => ytReady ??= new Promise((res) => {
+  window.onYouTubeIframeAPIReady = () => res(window.YT);
+  document.head.append(Object.assign(document.createElement('script'), { src: 'https://www.youtube.com/iframe_api' }));
+});
+
+async function renderPage(n) {
+  const page = await pdf.getPage(n);
+  const base = page.getViewport({ scale: 1 });
+  const fit = Math.min((stage.clientWidth - 24) / base.width, stage.clientHeight / base.height);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  const vp = page.getViewport({ scale: fit * dpr });
+  task?.cancel();
+  const off = document.createElement('canvas'); off.width = vp.width; off.height = vp.height;
+  task = page.render({ canvasContext: off.getContext('2d'), viewport: vp });
+  try { await task.promise; } catch { return; }
+  if (slides[cur].page !== n) return;
+  cv.width = off.width; cv.height = off.height;
+  cv.style.width = base.width * fit + 'px'; cv.style.height = base.height * fit + 'px';
+  cv.getContext('2d').drawImage(off, 0, 0);
+}
+
+function show(i) {
+  cur = Math.max(0, Math.min(slides.length - 1, i));
+  const s = slides[cur];
+  playing = false; videoBox.replaceChildren();
+  cv.hidden = !!s.video; videoBox.hidden = !s.video; stage.classList.toggle('video', !!s.video);
+  if (s.video) {
+    if (s.video.kind === 'file') {
+      const v = Object.assign(document.createElement('video'), { src: s.video.src, controls: true, playsInline: true, preload: 'metadata' });
+      v.onplaying = () => playing = true;
+      v.onpause = v.onended = v.onwaiting = () => playing = false;
+      videoBox.append(v);
+    } else {
+      const box = document.createElement('div'); box.className = 'yt';
+      const el = document.createElement('div'); box.append(el); videoBox.append(box);
+      loadYT().then((YT) => {
+        if (slides[cur] !== s || !el.isConnected) return;
+        new YT.Player(el, { videoId: s.video.src, playerVars: { rel: 0, playsinline: 1 },
+          events: { onStateChange: (e) => { if (slides[cur] === s) playing = e.data === YT.PlayerState.PLAYING; } } });
+      });
+    }
+  } else renderPage(s.page);
+  $('#pos').textContent = `${cur + 1} / ${slides.length}`;
+  $('#prev').disabled = cur === 0; $('#next').disabled = cur === slides.length - 1;
+  $('#progress div').style.width = ((cur + 1) / slides.length) * 100 + '%';
+}
+const go = (d) => show(cur + d);
+$('#prev').onclick = $('.nav.prev').onclick = () => go(-1);
+$('#next').onclick = $('.nav.next').onclick = () => go(1);
+addEventListener('keydown', (e) => {
+  if (['ArrowRight', 'PageDown'].includes(e.key) || (e.key === ' ' && !slides[cur].video)) go(1);
+  else if (['ArrowLeft', 'PageUp'].includes(e.key)) go(-1);
+});
+let tx = null;
+stage.addEventListener('touchstart', (e) => tx = e.touches[0].clientX, { passive: true });
+stage.addEventListener('touchend', (e) => { if (tx === null) return; const dx = e.changedTouches[0].clientX - tx; tx = null; if (Math.abs(dx) > 50) go(dx < 0 ? 1 : -1); });
+let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => slides[cur].page && renderPage(slides[cur].page), 120); });
+show(0);
+</script>
+</body>
+</html>

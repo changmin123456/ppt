@@ -1,0 +1,17 @@
+{
+  "name": "deckshare",
+  "version": "1.0.0",
+  "private": true,
+  "description": "자료(PPT/PDF)를 링크로 공유하고 열람을 추적하는 도구",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22.5"
+  },
+  "dependencies": {
+    "express": "^4.22.3",
+    "multer": "^2.5.0",
+    "pdfjs-dist": "^4.10.38"
+  }
+}
